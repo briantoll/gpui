@@ -250,6 +250,37 @@ at run time. `Img::extensions()` still lists `webp` (upstream's list).
 | linked image (linker map, symbols kept) | 30,196,047 B | 29,842,739 B (−353,308) |
 | `image_webp` / `image` (map) | 255,196 / 259,301 B | – / 229,057 B |
 
+# Patch 7: taffy CSS Grid off
+
+## Why
+
+gpui 0.2.2 depends on `taffy = "=0.9.0"` with its default features, which
+include `grid` (CSS Grid layout and the `grid` crate) and
+`detailed_layout_info`. Cassetta uses flexbox and block layout only:
+nothing in `crates/shell` or `crates/ui` calls `.grid()`, sets
+`Display::Grid`, or references `grid_cols`, `grid_rows`, `GridLocation`,
+or `GridPlacement`.
+
+## The hunks (`Cargo.toml`, `src/style.rs`, `src/styled.rs`, `src/geometry.rs`, `src/taffy.rs`)
+
+| Where | What |
+|---|---|
+| `Cargo.toml` `[dependencies.taffy]` | `default-features = false`, `features = ["std", "taffy_tree", "flexbox", "block_layout", "calc", "content_size"]` (`grid` and `detailed_layout_info` dropped). |
+| `src/style.rs` | `Display::Grid` variant and `From<Display>` arm, `Style::{grid_cols, grid_rows, grid_location}` fields and defaults, and `StyleRefinement::grid_location_mut` removed. |
+| `src/styled.rs` | `Styled::{grid, grid_cols, grid_rows, col_start, col_start_auto, col_end, col_end_auto, col_span, col_span_full, row_start, row_start_auto, row_end, row_end_auto, row_span, row_span_full}` removed. |
+| `src/geometry.rs` | `GridLocation`, `GridPlacement`, `From<GridPlacement> for taffy::GridPlacement`, and the `TaffyGridLine`/`TaffyGridSpan`/`Range` imports removed. |
+| `src/taffy.rs` | `to_grid_line`, `to_grid_repeat`, the four `grid_*` fields in `ToTaffy<taffy::style::Style> for Style`, and the `Range` import removed. |
+
+What it gives up: gpui's CSS Grid layout API (`Display::Grid`,
+`Styled::grid()`, `grid_cols`/`grid_rows`, `col_*`/`row_*`,
+`GridLocation`, `GridPlacement`). Flexbox and block layout are unchanged.
+
+## Measured (Cassetta's shell, release with fat LTO, stripped, aarch64, 2026-12-02)
+
+| | before (patch 6) | patch 7 |
+|---|---|---|
+| `cassetta-shell` file size, stripped | 15,989,200 B | 15,807,424 B (−181,776, −1.1 %) |
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -283,5 +314,8 @@ in Zed main now holds the Linux text system), one commit per patch kept:
 6. WebP off: re-apply both hunks unless the consumer then wants WebP. If
    upstream's `img.rs` gains another WebP path, take it out too, and
    check `cargo tree -p gpui -e features` shows no `image/webp`.
+7. taffy CSS Grid off: re-apply all five hunks unless Cassetta begins
+   using CSS Grid. Check `cargo tree -p gpui -e features` shows no
+   `taffy/grid` or `taffy/detailed_layout_info`.
 
 If no patch is left, drop the fork.
