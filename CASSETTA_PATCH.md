@@ -2,7 +2,7 @@
 
 This repository is [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 0.2.2 exactly as published on crates.io (first commit, `Cargo.toml` as
-published, registry bookkeeping files dropped), plus five patches for
+published, registry bookkeeping files dropped), plus six patches for
 [Cassetta](https://github.com/briantoll/cassetta), one commit each, which
 pins it by rev:
 
@@ -19,6 +19,7 @@ the patches are offered under the same terms. The version stays `0.2.2`.
 3. **The dependency trim: `image` codecs, `oo7` behind `credentials`** (2026-10-24) — below.
 4. **`uniform_list` renders the items under its bottom padding** (2026-11-06) — below.
 5. **SVG without text: no shaping, no system font database** (2026-12-02) — below.
+6. **WebP off: `image` without `webp`** (2026-12-02) — below.
 
 # Patch 1: variable-font weights on Linux
 
@@ -217,6 +218,38 @@ Every one of Cassetta's 88 icons (44 SVG files, 44 hand-drawn) renders
 byte-identical through resvg 0.45.1 with and without text, at 1×, 2× and 4×;
 an SVG with a `text` element loses its glyphs, as expected.
 
+# Patch 6: WebP off
+
+## Why
+
+Patch 3 kept every codec gpui opens, WebP among them: `image`'s `webp`
+feature links `image-webp` (~255 KB in Cassetta's shell). Cassetta draws
+no WebP: its icons are SVG, and album art reaches `img()` only as the
+JPEG thumbnails its own worker writes. A read-only scan of its owner's
+library found no WebP cover among 63,019 songs (BMP and GIF covers exist,
+so those codecs stay). Cassetta refuses a WebP where one could come in
+(Get Info's art drop, import notes, the embed commands).
+
+## The hunks (`Cargo.toml`, `src/elements/img.rs`)
+
+| Where | What |
+|---|---|
+| `Cargo.toml` `[dependencies.image]` | `features = ["bmp", "gif", "jpeg", "png"]` (`webp` dropped). |
+| `elements/img.rs` | The `ImageFormat::WebP` arm (its `WebPDecoder` animation path) and the `webp::WebPDecoder` import are gone: a WebP falls through to `load_from_memory_with_format`, which returns `image`'s unsupported-format error, the path every unknown format takes. |
+
+What it gives up: an `img()` WebP, animated or not, fails to decode.
+`Image::to_image_data` (`platform.rs`, clipboard and `Image` sources)
+still names `ImageFormat::Webp`; it compiles and returns the same error
+at run time. `Img::extensions()` still lists `webp` (upstream's list).
+
+## Measured (Cassetta's shell, release with fat LTO, aarch64, 2026-12-02)
+
+| | before (patch 5) | patch 6 |
+|---|---|---|
+| `cassetta-shell` file size, stripped | 30,644,712 B | 30,297,544 B (−347,168) |
+| linked image (linker map, symbols kept) | 30,196,047 B | 29,842,739 B (−353,308) |
+| `image_webp` / `image` (map) | 255,196 / 259,301 B | – / 229,057 B |
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -247,5 +280,8 @@ in Zed main now holds the Linux text system), one commit per patch kept:
    resvg's text optional. Check that the new `svg_renderer.rs` reads no
    font database elsewhere (`fontdb`, `load_system_fonts`) and that
    `cargo tree -p gpui -e features` shows no `resvg/text`.
+6. WebP off: re-apply both hunks unless the consumer then wants WebP. If
+   upstream's `img.rs` gains another WebP path, take it out too, and
+   check `cargo tree -p gpui -e features` shows no `image/webp`.
 
 If no patch is left, drop the fork.
