@@ -352,13 +352,12 @@ version = "0.6"
 version = "0.2.2"
 package = "gpui_refineable"
 
+# Cassetta patch: SVG without text (CASSETTA_PATCH.md, patch 5). Upstream enables
+# `text`, `system-fonts` and `memmap-fonts`, which shape <text> with rustybuzz over a
+# database of every system font; gpui's icons carry no text.
 [dependencies.resvg]
 version = "0.45.0"
-features = [
-    "text",
-    "system-fonts",
-    "memmap-fonts",
-]
+features = []
 default-features = false
 
 [dependencies.schemars]

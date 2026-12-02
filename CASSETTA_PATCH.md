@@ -2,7 +2,7 @@
 
 This repository is [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 0.2.2 exactly as published on crates.io (first commit, `Cargo.toml` as
-published, registry bookkeeping files dropped), plus four patches for
+published, registry bookkeeping files dropped), plus five patches for
 [Cassetta](https://github.com/briantoll/cassetta), one commit each, which
 pins it by rev:
 
@@ -18,6 +18,7 @@ the patches are offered under the same terms. The version stays `0.2.2`.
 2. **The font fallback's last stage off on Linux** (2026-10-24) — below.
 3. **The dependency trim: `image` codecs, `oo7` behind `credentials`** (2026-10-24) — below.
 4. **`uniform_list` renders the items under its bottom padding** (2026-11-06) — below.
+5. **SVG without text: no shaping, no system font database** (2026-12-02) — below.
 
 # Patch 1: variable-font weights on Linux
 
@@ -178,6 +179,44 @@ item_height)` more items per frame, which is what the top padding already
 costs. A list whose bottom padding was relied on as a blank band under its
 rows gets rows there; none of Cassetta's does.
 
+# Patch 5: SVG without text
+
+## Why
+
+gpui 0.2.2 builds `resvg` with `text`, `system-fonts` and `memmap-fonts`, and
+`SvgRenderer::new` hands usvg a font resolver over a database of every
+installed font (loaded once, on the first SVG with text). That links a text
+shaper (`rustybuzz`), a font parser (`ttf-parser`), `fontdb` and usvg's text
+layout into every gpui app, to draw `<text>` inside SVG files. gpui draws
+SVGs as monochrome icons (`svg()`), and Cassetta's icons carry no text: its
+shell has a test that fails if any bundled or hand-drawn icon gains a text
+element.
+
+## The hunks (`Cargo.toml`, `src/svg_renderer.rs`)
+
+| Where | What |
+|---|---|
+| `Cargo.toml` `[dependencies.resvg]` | `features = []` (was `text`, `system-fonts`, `memmap-fonts`); `default-features = false` as before. |
+| `SvgRenderer::new` | `usvg::Options::default()`; the `FONT_DB` `LazyLock` and the font resolver closure are gone, and `LazyLock` leaves the imports. |
+
+What it gives up: an SVG's `text`, `tspan` and `textPath` elements are
+skipped by usvg's converter (the `EId::Text` arm is compiled out), so the
+rest of the drawing renders and the text does not. Nothing fails. gpui's
+other text (every `div` label) is the platform text system's and is
+unchanged.
+
+## Measured (Cassetta's shell, release with fat LTO, stripped, aarch64, 2026-12-02)
+
+| | before (patch 4) | patch 5 |
+|---|---|---|
+| `cassetta-shell` file size | 31,517,664 B | 30,656,944 B (−860,720, −2.7 %) |
+| linked image (linker map, symbols kept) | 31,028,223 B | 30,198,851 B (−829,372) |
+| `rustybuzz` / `ttf_parser` / `fontdb` (map) | 240,405 / 102,820 / 21,960 B | – / – / – |
+
+Every one of Cassetta's 88 icons (44 SVG files, 44 hand-drawn) renders
+byte-identical through resvg 0.45.1 with and without text, at 1×, 2× and 4×;
+an SVG with a `text` element loses its glyphs, as expected.
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -204,5 +243,9 @@ in Zed main now holds the Linux text system), one commit per patch kept:
    visible height (or clips items to the padded bounds and scrolls content
    through the padding some other way), drop the patch; else re-apply the
    hunk and re-check Cassetta's Songs list mid-scroll under the player bar.
+5. SVG without text: re-apply both hunks unless upstream already makes
+   resvg's text optional. Check that the new `svg_renderer.rs` reads no
+   font database elsewhere (`fontdb`, `load_system_fonts`) and that
+   `cargo tree -p gpui -e features` shows no `resvg/text`.
 
 If no patch is left, drop the fork.
