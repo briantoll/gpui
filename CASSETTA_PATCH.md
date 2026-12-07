@@ -2,7 +2,7 @@
 
 This repository is [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 0.2.2 exactly as published on crates.io (first commit, `Cargo.toml` as
-published, registry bookkeeping files dropped), plus eight patches for
+published, registry bookkeeping files dropped), plus nine patches for
 [Cassetta](https://github.com/briantoll/cassetta), one commit each, which
 pins it by rev:
 
@@ -22,6 +22,7 @@ the patches are offered under the same terms. The version stays `0.2.2`.
 6. **WebP off: `image` without `webp`** (2026-12-02) — below.
 7. **taffy CSS Grid off** (2026-12-02) — below.
 8. **macOS `DisplayLink`: reuse per window, stop when clean, and release on drop** (2026-12-07) — below.
+9. **`Window`: drop the 1 s post-input empty-present loop** (2026-12-07) — below.
 
 # Patch 1: variable-font weights on Linux
 
@@ -321,6 +322,37 @@ cycles, `CVDisplayLink` allocations grew from 1 (1,536 B) to 22 (33,792 B).
 | Cold-wake search `key→render` overhead above `filter` (`--bench-search=love`, 400 ms idle gaps) | +0.06 to +3.04 ms | **+0.09 to +0.13 ms** |
 | Songs / Albums 600-frame scroll `p50` | 8.33 / 8.33 ms | **8.34 / 8.32 ms** |
 
+# Patch 9: `Window`: drop the 1 s post-input empty-present loop
+
+## Why
+
+In `Window::new` (`src/window.rs`), gpui 0.2.2 kept `needs_present` true for
+1 full second after window creation (`last_input_timestamp = Instant::now()`)
+and after every `PlatformInput` dispatched while the window is active—including
+passive `MouseMove` events (`setAcceptsMouseMovedEvents_(YES)`). Upstream Zed's
+comment gave the reason: *"Keep presenting the current scene for 1 extra second
+since the last input to prevent the display from underclocking the refresh
+rate"* (keeping Apple ProMotion displays pinned at 120 Hz between ~200 ms
+typing pauses in a code editor).
+
+On macOS, `window.present()` calls `MetalRenderer::draw(&rendered_frame.scene)`,
+which acquires a `CAMetalDrawable`, uploads every primitive in the scene to an
+instance buffer, encodes a full Metal render pass, and commits a command buffer
+on every vsync (120 full Metal passes for every cursor nudge or click).
+
+Cassetta is a music player: continuous gestures (trackpad scroll, momentum
+fling, scrollbar/splitter drag, live resize, `request_animation_frame`) dirty
+the window on every vsync and hold ProMotion at 120 Hz (`scroll_p50_ms` = 8.34,
+`albums_p50_ms` = 8.32 ms), while Patch 8's immediate main-queue merge draws
+the first frame after an idle pause in ~0.1 ms without keeping the GPU and
+display link spinning for a trailing second.
+
+## The hunks (`src/window.rs`)
+
+| Where | What |
+|---|---|
+| `Window`, `Window::new`, `Window::dispatch_event` | `last_input_timestamp` and the 1 s `active && last_input_timestamp.elapsed() < Duration::from_secs(1)` presentation keepalive are removed; `dispatch_event` requests a frame when `needs_present` was set (`dispatch_key_event`), while view invalidations and `on_next_frame` wake via Patch 8. |
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -362,5 +394,8 @@ in Zed main now holds the Linux text system), one commit per patch kept:
    scheduling and stopped `mem::forget`ting `DisplayLink`. Re-verify with
    `heap` across close/reopen cycles (`CVDisplayLink` stays at 1) and visible
    vs minimised idle `csw/s`.
+9. Post-input empty presents: check `on_request_frame` in `src/window.rs` for
+   `last_input_timestamp`; drop it again unless upstream already made it
+   opt-in or replaced it with `CADisplayLink` `preferredFrameRateRange`.
 
 If no patch is left, drop the fork.
