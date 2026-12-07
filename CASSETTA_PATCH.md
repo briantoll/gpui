@@ -2,7 +2,7 @@
 
 This repository is [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 0.2.2 exactly as published on crates.io (first commit, `Cargo.toml` as
-published, registry bookkeeping files dropped), plus six patches for
+published, registry bookkeeping files dropped), plus eight patches for
 [Cassetta](https://github.com/briantoll/cassetta), one commit each, which
 pins it by rev:
 
@@ -20,6 +20,8 @@ the patches are offered under the same terms. The version stays `0.2.2`.
 4. **`uniform_list` renders the items under its bottom padding** (2026-11-06) — below.
 5. **SVG without text: no shaping, no system font database** (2026-12-02) — below.
 6. **WebP off: `image` without `webp`** (2026-12-02) — below.
+7. **taffy CSS Grid off** (2026-12-02) — below.
+8. **macOS `DisplayLink`: reuse per window, stop when clean, and release on drop** (2026-12-07) — below.
 
 # Patch 1: variable-font weights on Linux
 
@@ -281,6 +283,44 @@ What it gives up: gpui's CSS Grid layout API (`Display::Grid`,
 |---|---|---|
 | `cassetta-shell` file size, stripped | 15,989,200 B | 15,807,424 B (−181,776, −1.1 %) |
 
+# Patch 8: macOS `DisplayLink` reuse, stop when clean, and release on drop
+
+## Why
+
+On macOS, gpui 0.2.2 runs a `CVDisplayLink` non-stop at the display's refresh
+rate (up to 120 Hz on ProMotion) whenever the window is visible, even when
+nothing is dirty and no frame callbacks are pending. On Cassetta's energy
+baseline (`docs/ENERGY_BASELINE.md`), `CVDisplayLink` was the busiest idle
+thread while visible (+0.5–0.65 % CPU and +255–265 context switches/s over
+minimised).
+
+In addition, `MacWindowState::stop_display_link` dropped `self.display_link`
+on every occlusion change, screen change, `displayLayer:`, and
+`windowDidBecomeKey:` after the first, while `DisplayLink::drop` called
+`std::mem::forget(self.display_link.take())` and cancelled `frame_requests`
+without `dispatch_release` (after `stop()` had suspended the dispatch source).
+Measured with `/usr/bin/heap` across 15 `File ▸ Close` / `Window ▸ Cassetta`
+cycles, `CVDisplayLink` allocations grew from 1 (1,536 B) to 22 (33,792 B).
+
+## The hunks (`build.rs`, `src/platform.rs`, `src/platform/mac/display_link.rs`, `src/platform/mac/window.rs`, `src/window.rs`)
+
+| Where | What |
+|---|---|
+| `build.rs` | `dispatch_release` added to `generate_dispatch_bindings()`, unused `dispatch_suspend` dropped. |
+| `src/platform/mac/display_link.rs` | `frame_requests` is resumed once on creation (never left suspended); `DisplayLink` tracks `display_id` and `running`, updates displays in place with `CVDisplayLinkSetCurrentCGDisplay`, and merges one immediate main-queue frame request on a cold `running: false -> true` start so the first frame after idle draws on the current turn instead of waiting ~1 vsync for CoreVideo's IO thread to spin up. `Drop` stops the link, cancels `frame_requests`, and defers `CVDisplayLinkRelease` + `dispatch_release` 50 ms on the main queue so CoreVideo's background thread finishes unwinding without racing or leaking. |
+| `src/platform.rs`, `src/window.rs` | `PlatformWindow` gains default-no-op `request_frame_waker`, `frame_completed_callback`, and `set_needs_frame`. `WindowInvalidator` calls the waker on `dirty: false -> true` transitions (`cx.notify`, `window.refresh`, `cx.refresh_windows`); `Window::on_next_frame` (and `request_animation_frame`) wakes when `next_frame_callbacks` becomes non-empty; `on_request_frame` skips `App::update_window` on empty ticks and reports `(did_work, has_pending_frame)` at the end of each tick. |
+| `src/platform/mac/window.rs` | One `DisplayLink` is reused for the life of `MacWindow` across occlusion, screen, key-status, and `displayLayer:` transitions, and paused after `IDLE_FRAMES_BEFORE_STOP` (3) consecutive empty vsyncs (~25 ms at 120 Hz) so trackpad scroll/drag gestures never thrash `CVDisplayLinkStop`/`Start` between HID packets. |
+
+## Measured (Cassetta's shell, release, M1 Max ProMotion, 2026-12-07, combined with Patches 9–10)
+
+| | before (patch 7, on `b9f27d2`) | patches 8–10 |
+|---|---|---|
+| Visible idle CPU % / context switches/s (`top -d`, 32 s) | ~1.0 % / ~670 csw/s (1.2 % / 792 before `#70`) | **0.3 % (0.1 % in gate bench) / 408 csw/s** (matches minimised 0.2 % / 407 csw/s) |
+| Visible playing CPU % / context switches/s | 6.3–7.6 % / ~1,190 csw/s | **6.5–6.6 % (4.9 % in gate bench) / 899–919 csw/s** |
+| `CVDisplayLink` heap instances across 15 close/reopen cycles (`heap`) | 1 → 22 (1,536 → 33,792 B, +21 leaked) | **1 → 1 (1,536 → 1,536 B, 0 leaked)** |
+| Cold-wake search `key→render` overhead above `filter` (`--bench-search=love`, 400 ms idle gaps) | +0.06 to +3.04 ms | **+0.09 to +0.13 ms** |
+| Songs / Albums 600-frame scroll `p50` | 8.33 / 8.33 ms | **8.34 / 8.32 ms** |
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -317,5 +357,10 @@ in Zed main now holds the Linux text system), one commit per patch kept:
 7. taffy CSS Grid off: re-apply all five hunks unless Cassetta begins
    using CSS Grid. Check `cargo tree -p gpui -e features` shows no
    `taffy/grid` or `taffy/detailed_layout_info`.
+8. macOS `DisplayLink` reuse, stop-when-clean, and drop release: check whether
+   upstream has switched macOS to `CADisplayLink` or demand-driven frame
+   scheduling and stopped `mem::forget`ting `DisplayLink`. Re-verify with
+   `heap` across close/reopen cycles (`CVDisplayLink` stays at 1) and visible
+   vs minimised idle `csw/s`.
 
 If no patch is left, drop the fork.

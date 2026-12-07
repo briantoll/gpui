@@ -1,19 +1,23 @@
 use crate::{
     dispatch_get_main_queue,
     dispatch_sys::{
-        _dispatch_source_type_data_add, dispatch_resume, dispatch_set_context,
-        dispatch_source_cancel, dispatch_source_create, dispatch_source_merge_data,
-        dispatch_source_set_event_handler_f, dispatch_source_t, dispatch_suspend,
+        _dispatch_source_type_data_add, DISPATCH_TIME_NOW, dispatch_after_f, dispatch_release,
+        dispatch_resume, dispatch_set_context, dispatch_source_cancel, dispatch_source_create,
+        dispatch_source_merge_data, dispatch_source_set_event_handler_f, dispatch_source_t,
+        dispatch_time,
     },
 };
 use anyhow::Result;
 use core_graphics::display::CGDirectDisplayID;
-use std::ffi::c_void;
+use foreign_types::ForeignType;
+use std::{ffi::c_void, time::Duration};
 use util::ResultExt;
 
 pub struct DisplayLink {
     display_link: Option<sys::DisplayLink>,
     frame_requests: dispatch_source_t,
+    display_id: CGDirectDisplayID,
+    running: bool,
 }
 
 impl DisplayLink {
@@ -51,54 +55,124 @@ impl DisplayLink {
                 data,
             );
             dispatch_source_set_event_handler_f(frame_requests, Some(callback));
+            dispatch_resume(crate::dispatch_sys::dispatch_object_t {
+                _ds: frame_requests,
+            });
 
-            let display_link = sys::DisplayLink::new(
+            let display_link = match sys::DisplayLink::new(
                 display_id,
                 display_link_callback,
                 frame_requests as *mut c_void,
-            )?;
+            ) {
+                Ok(display_link) => display_link,
+                Err(err) => {
+                    dispatch_source_cancel(frame_requests);
+                    dispatch_release(crate::dispatch_sys::dispatch_object_t {
+                        _ds: frame_requests,
+                    });
+                    return Err(err);
+                }
+            };
 
             Ok(Self {
                 display_link: Some(display_link),
                 frame_requests,
+                display_id,
+                running: false,
             })
         }
     }
 
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn set_current_display(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+        if self.display_id != display_id {
+            unsafe {
+                self.display_link
+                    .as_mut()
+                    .unwrap()
+                    .set_current_display(display_id)?;
+            }
+            self.display_id = display_id;
+        }
+        Ok(())
+    }
+
     pub fn start(&mut self) -> Result<()> {
-        unsafe {
-            dispatch_resume(crate::dispatch_sys::dispatch_object_t {
-                _ds: self.frame_requests,
-            });
-            self.display_link.as_mut().unwrap().start()?;
+        if !self.running {
+            unsafe {
+                self.display_link.as_mut().unwrap().start()?;
+                // Draw the first frame after an idle stop on the current main-queue turn
+                // instead of waiting ~1 vsync for CoreVideo's IO thread to spin up.
+                dispatch_source_merge_data(self.frame_requests, 1);
+            }
+            self.running = true;
         }
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<()> {
-        unsafe {
-            dispatch_suspend(crate::dispatch_sys::dispatch_object_t {
-                _ds: self.frame_requests,
-            });
-            self.display_link.as_mut().unwrap().stop()?;
+        if self.running {
+            self.running = false;
+            unsafe {
+                self.display_link.as_mut().unwrap().stop()?;
+            }
         }
         Ok(())
+    }
+}
+
+struct DeferredRelease {
+    display_link: *mut sys::CVDisplayLink,
+    frame_requests: dispatch_source_t,
+}
+
+unsafe extern "C" fn release_display_link_deferred(ctx: *mut c_void) {
+    unsafe {
+        let deferred = Box::from_raw(ctx as *mut DeferredRelease);
+        if !deferred.display_link.is_null() {
+            sys::CVDisplayLinkRelease(deferred.display_link);
+        }
+        dispatch_release(crate::dispatch_sys::dispatch_object_t {
+            _ds: deferred.frame_requests,
+        });
     }
 }
 
 impl Drop for DisplayLink {
     fn drop(&mut self) {
         self.stop().log_err();
-        // We see occasional segfaults on the CVDisplayLink thread.
-        //
-        // It seems possible that this happens because CVDisplayLinkRelease releases the CVDisplayLink
-        // on the main thread immediately, but the background thread that CVDisplayLink uses for timers
-        // is still accessing it.
-        //
-        // We might also want to upgrade to CADisplayLink, but that requires dropping old macOS support.
-        std::mem::forget(self.display_link.take());
+        let display_link_ptr = self
+            .display_link
+            .take()
+            .map(|dl| {
+                let ptr = dl.as_ptr();
+                std::mem::forget(dl);
+                ptr
+            })
+            .unwrap_or(std::ptr::null_mut());
         unsafe {
             dispatch_source_cancel(self.frame_requests);
+            // Defer CVDisplayLinkRelease and dispatch_release briefly on the main queue:
+            // CoreVideo's background IO thread can still touch CVDisplayLink (or finish an
+            // in-flight callback referencing frame_requests) while unwinding right after
+            // CVDisplayLinkStop returns.
+            let deferred = Box::into_raw(Box::new(DeferredRelease {
+                display_link: display_link_ptr,
+                frame_requests: self.frame_requests,
+            }));
+            let when = dispatch_time(
+                DISPATCH_TIME_NOW as u64,
+                Duration::from_millis(50).as_nanos() as i64,
+            );
+            dispatch_after_f(
+                when,
+                dispatch_get_main_queue(),
+                deferred as *mut c_void,
+                Some(release_display_link_deferred),
+            );
         }
     }
 }
@@ -262,6 +336,18 @@ mod sys {
     }
 
     impl DisplayLinkRef {
+        pub unsafe fn set_current_display(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+            unsafe {
+                let code = CVDisplayLinkSetCurrentCGDisplay(self, display_id);
+                anyhow::ensure!(
+                    code == 0,
+                    "could not assign display to display link, code: {}",
+                    code
+                );
+                Ok(())
+            }
+        }
+
         /// Apple docs: [CVDisplayLinkStart](https://developer.apple.com/documentation/corevideo/1457193-cvdisplaylinkstart?language=objc)
         pub unsafe fn start(&mut self) -> Result<()> {
             unsafe {

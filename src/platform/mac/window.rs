@@ -385,6 +385,8 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
     }
 }
 
+const IDLE_FRAMES_BEFORE_STOP: u8 = 3;
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
@@ -392,6 +394,9 @@ struct MacWindowState {
     native_view: NonNull<Object>,
     blurred_view: Option<id>,
     display_link: Option<DisplayLink>,
+    needs_frame: bool,
+    in_synchronous_present: bool,
+    idle_frames: u8,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
@@ -473,28 +478,50 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
-        self.stop_display_link();
-        unsafe {
-            if !self
-                .native_window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
-            {
-                return;
-            }
-        }
-        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
-        if let Some(mut display_link) =
-            DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
-        {
-            display_link.start().log_err();
-            self.display_link = Some(display_link);
-        }
+    fn request_frame(&mut self) {
+        self.needs_frame = true;
+        self.idle_frames = 0;
+        self.update_display_link();
     }
 
-    fn stop_display_link(&mut self) {
-        self.display_link = None;
+    fn on_frame_completed(&mut self, did_work: bool, has_pending_frame: bool) {
+        self.needs_frame = has_pending_frame;
+        if did_work || has_pending_frame {
+            self.idle_frames = 0;
+        } else {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+        }
+        self.update_display_link();
+    }
+
+    fn update_display_link(&mut self) {
+        let visible = unsafe {
+            self.native_window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+        };
+        let should_run = visible
+            && !self.in_synchronous_present
+            && (self.needs_frame || self.idle_frames < IDLE_FRAMES_BEFORE_STOP);
+        if should_run {
+            let screen = unsafe { self.native_window.screen() };
+            if screen == nil {
+                return;
+            }
+            let display_id = unsafe { display_id_for_screen(screen) };
+            if let Some(display_link) = self.display_link.as_mut() {
+                display_link.set_current_display(display_id).log_err();
+                display_link.start().log_err();
+            } else if let Some(mut display_link) =
+                DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step)
+                    .log_err()
+            {
+                display_link.start().log_err();
+                self.display_link = Some(display_link);
+            }
+        } else if let Some(display_link) = self.display_link.as_mut() {
+            display_link.stop().log_err();
+        }
     }
 
     fn is_maximized(&self) -> bool {
@@ -689,6 +716,9 @@ impl MacWindow {
                 native_view: NonNull::new_unchecked(native_view),
                 blurred_view: None,
                 display_link: None,
+                needs_frame: true,
+                in_synchronous_present: false,
+                idle_frames: 0,
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window as *mut _,
@@ -1377,7 +1407,36 @@ impl PlatformWindow for MacWindow {
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.as_ref().lock().request_frame_callback = Some(callback);
+        let mut lock = self.0.as_ref().lock();
+        lock.request_frame_callback = Some(callback);
+        lock.request_frame();
+    }
+
+    fn request_frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let weak = Arc::downgrade(&self.0);
+        Some(Rc::new(move || {
+            if let Some(state) = weak.upgrade() {
+                state.lock().request_frame();
+            }
+        }))
+    }
+
+    fn frame_completed_callback(&self) -> Option<Rc<dyn Fn(bool, bool)>> {
+        let weak = Arc::downgrade(&self.0);
+        Some(Rc::new(move |did_work, has_pending_frame| {
+            if let Some(state) = weak.upgrade() {
+                state.lock().on_frame_completed(did_work, has_pending_frame);
+            }
+        }))
+    }
+
+    fn set_needs_frame(&self, needs_frame: bool) {
+        let mut lock = self.0.as_ref().lock();
+        if needs_frame {
+            lock.request_frame();
+        } else {
+            lock.on_frame_completed(false, false);
+        }
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>) {
@@ -1914,9 +1973,9 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
             .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
         {
             lock.move_traffic_light();
-            lock.start_display_link();
+            lock.request_frame();
         } else {
-            lock.stop_display_link();
+            lock.update_display_link();
         }
     }
 }
@@ -1970,7 +2029,14 @@ extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
 extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.start_display_link();
+    let screen = unsafe { lock.native_window.screen() };
+    if screen != nil
+        && let Some(display_link) = lock.display_link.as_mut()
+    {
+        let display_id = unsafe { display_id_for_screen(screen) };
+        display_link.set_current_display(display_id).log_err();
+    }
+    lock.request_frame();
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {
@@ -2011,7 +2077,8 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
             if let Some(mut callback) = lock.request_frame_callback.take() {
                 #[cfg(not(feature = "macos-blade"))]
                 lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
+                lock.in_synchronous_present = true;
+                lock.update_display_link();
                 drop(lock);
                 callback(Default::default());
 
@@ -2019,7 +2086,8 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
                 lock.request_frame_callback = Some(callback);
                 #[cfg(not(feature = "macos-blade"))]
                 lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
+                lock.in_synchronous_present = false;
+                lock.update_display_link();
             }
         } else {
             lock.activated_least_once = true;
@@ -2139,7 +2207,8 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         #[cfg(not(feature = "macos-blade"))]
         lock.renderer.set_presents_with_transaction(true);
-        lock.stop_display_link();
+        lock.in_synchronous_present = true;
+        lock.update_display_link();
         drop(lock);
         callback(Default::default());
 
@@ -2147,7 +2216,8 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
         lock.request_frame_callback = Some(callback);
         #[cfg(not(feature = "macos-blade"))]
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link();
+        lock.in_synchronous_present = false;
+        lock.update_display_link();
     }
 }
 
@@ -2155,6 +2225,13 @@ unsafe extern "C" fn step(view: *mut c_void) {
     let view = view as id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if !lock
+        .display_link
+        .as_ref()
+        .is_some_and(|display_link| display_link.is_running())
+    {
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);

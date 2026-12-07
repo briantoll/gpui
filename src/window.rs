@@ -95,6 +95,7 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    pub wake: Option<Rc<dyn Fn()>>,
 }
 
 #[derive(Clone)]
@@ -103,26 +104,33 @@ pub(crate) struct WindowInvalidator {
 }
 
 impl WindowInvalidator {
-    pub fn new() -> Self {
+    pub fn new(wake: Option<Rc<dyn Fn()>>) -> Self {
         WindowInvalidator {
             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                wake,
             })),
         }
     }
 
     pub fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
-        let mut inner = self.inner.borrow_mut();
-        inner.dirty_views.insert(entity);
-        if inner.draw_phase == DrawPhase::None {
-            inner.dirty = true;
-            cx.push_effect(Effect::Notify { emitter: entity });
-            true
-        } else {
-            false
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            inner.dirty_views.insert(entity);
+            if inner.draw_phase == DrawPhase::None {
+                let was_dirty = mem::replace(&mut inner.dirty, true);
+                cx.push_effect(Effect::Notify { emitter: entity });
+                if !was_dirty { inner.wake.clone() } else { None }
+            } else {
+                return false;
+            }
+        };
+        if let Some(wake) = wake {
+            wake();
         }
+        true
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -130,7 +138,18 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            let was_dirty = mem::replace(&mut inner.dirty, dirty);
+            if dirty && !was_dirty {
+                inner.wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -986,7 +1005,9 @@ impl Window {
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
-        let invalidator = WindowInvalidator::new();
+        let frame_waker = platform_window.request_frame_waker();
+        let frame_completed = platform_window.frame_completed_callback();
+        let invalidator = WindowInvalidator::new(frame_waker);
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1023,11 +1044,12 @@ impl Window {
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
-                let next_frame_callbacks = next_frame_callbacks.take();
-                if !next_frame_callbacks.is_empty() {
+                let callbacks = next_frame_callbacks.take();
+                let had_callbacks = !callbacks.is_empty();
+                if had_callbacks {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in next_frame_callbacks {
+                            for callback in callbacks {
                                 callback(window, cx);
                             }
                         })
@@ -1036,12 +1058,14 @@ impl Window {
 
                 // Keep presenting the current scene for 1 extra second since the
                 // last input to prevent the display from underclocking the refresh rate.
-                let needs_present = request_frame_options.require_presentation
+                let should_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || (active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
+                let mut drew_or_presented = false;
                 if invalidator.is_dirty() || request_frame_options.force_render {
+                    drew_or_presented = true;
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
@@ -1052,17 +1076,30 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if should_present {
+                    drew_or_presented = true;
                     handle
                         .update(&mut cx, |_, window, _| window.present())
                         .log_err();
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        window.complete_frame();
-                    })
-                    .log_err();
+                let did_work = had_callbacks || drew_or_presented;
+                if did_work {
+                    handle
+                        .update(&mut cx, |_, window, _| {
+                            window.complete_frame();
+                        })
+                        .log_err();
+                }
+
+                if let Some(frame_completed) = &frame_completed {
+                    let has_pending_frame = invalidator.is_dirty()
+                        || needs_present.get()
+                        || !next_frame_callbacks.borrow().is_empty()
+                        || (active.get()
+                            && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                    frame_completed(did_work, has_pending_frame);
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1642,7 +1679,15 @@ impl Window {
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
-        RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        let was_empty = {
+            let mut callbacks = RefCell::borrow_mut(&self.next_frame_callbacks);
+            let was_empty = callbacks.is_empty();
+            callbacks.push(Box::new(callback));
+            was_empty
+        };
+        if was_empty {
+            self.platform_window.set_needs_frame(true);
+        }
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3666,6 +3711,13 @@ impl Window {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
+        }
+
+        if self.needs_present.get()
+            || (self.active.get()
+                && self.last_input_timestamp.get().elapsed() < Duration::from_secs(1))
+        {
+            self.platform_window.set_needs_frame(true);
         }
 
         DispatchEventResult {
