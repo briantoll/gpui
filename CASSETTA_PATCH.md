@@ -2,7 +2,7 @@
 
 This repository is [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 0.2.2 exactly as published on crates.io (first commit, `Cargo.toml` as
-published, registry bookkeeping files dropped), plus nine patches for
+published, registry bookkeeping files dropped), plus ten patches for
 [Cassetta](https://github.com/briantoll/cassetta), one commit each, which
 pins it by rev:
 
@@ -23,6 +23,7 @@ the patches are offered under the same terms. The version stays `0.2.2`.
 7. **taffy CSS Grid off** (2026-12-02) — below.
 8. **macOS `DisplayLink`: reuse per window, stop when clean, and release on drop** (2026-12-07) — below.
 9. **`Window`: drop the 1 s post-input empty-present loop** (2026-12-07) — below.
+10. **macOS `MacDispatcher`: background tasks and timers at default QoS** (2026-12-07) — below.
 
 # Patch 1: variable-font weights on Linux
 
@@ -353,6 +354,26 @@ display link spinning for a trailing second.
 |---|---|
 | `Window`, `Window::new`, `Window::dispatch_event` | `last_input_timestamp` and the 1 s `active && last_input_timestamp.elapsed() < Duration::from_secs(1)` presentation keepalive are removed; `dispatch_event` requests a frame when `needs_present` was set (`dispatch_key_event`), while view invalidations and `on_next_frame` wake via Patch 8. |
 
+# Patch 10: macOS `MacDispatcher` QoS
+
+## Why
+
+gpui 0.2.2's `MacDispatcher::dispatch` and `dispatch_after`
+(`src/platform/mac/dispatcher.rs`) submitted every background executor task and
+every timer to `dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0)`
+(`QOS_CLASS_USER_INITIATED`), scheduling cover-art JPEG decodes and timer
+wakeups on Apple Silicon P-cores at high priority alongside the main UI thread.
+
+## The hunks (`build.rs`, `src/platform/mac/dispatcher.rs`)
+
+| Where | What |
+|---|---|
+| `build.rs` | `DISPATCH_QUEUE_PRIORITY_DEFAULT` replaces `DISPATCH_QUEUE_PRIORITY_HIGH` in `generate_dispatch_bindings()`. |
+| `MacDispatcher::dispatch`, `MacDispatcher::dispatch_after` | Both use `DISPATCH_QUEUE_PRIORITY_DEFAULT` (`QOS_CLASS_DEFAULT`), below `USER_INTERACTIVE` / `USER_INITIATED` so background decodes and timers do not compete with the main UI thread, without utility-QoS starvation when all cores are busy (e.g. during BPM import) or utility timer-coalescing slack. |
+
+Launch and scroll benchmarks hold (`warm_first_frame_ms` 337.5 → 306.5 ms;
+Songs/Albums `paint_p99` 3.13 / 1.89 ms vs 4.0 ms budget).
+
 # On the next gpui bump
 
 Start a fresh branch `cassetta-<version>` from the verbatim published crate and
@@ -397,5 +418,8 @@ in Zed main now holds the Linux text system), one commit per patch kept:
 9. Post-input empty presents: check `on_request_frame` in `src/window.rs` for
    `last_input_timestamp`; drop it again unless upstream already made it
    opt-in or replaced it with `CADisplayLink` `preferredFrameRateRange`.
+10. `MacDispatcher` QoS: check `src/platform/mac/dispatcher.rs`; keep background
+    tasks and timers at default priority (`DISPATCH_QUEUE_PRIORITY_DEFAULT`)
+    unless upstream already routes `TaskLabel`/QoS off `DISPATCH_QUEUE_PRIORITY_HIGH`.
 
 If no patch is left, drop the fork.
